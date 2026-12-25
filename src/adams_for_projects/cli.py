@@ -5,7 +5,7 @@ import datetime as dt
 import os
 import re
 import sys
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, Iterator, List, NamedTuple, Tuple
 
 from .aps_client import APSClient, APSClientError
 from .scoring import score_title, infer_angle, doc_bonus
@@ -108,6 +108,55 @@ def _extract_nei_id(title: str) -> str:
         return ""
     return f"{m.group(1)}-{m.group(2)}"
 
+
+# A full LER number alone is not unique across facilities. Keep the entire
+# facility, unit, subject and revision text, stripping only a filing wrapper.
+_LER_REFERENCE = re.compile(r"\b(?:ler|licensee event report)\b.*\d{3,4}-\d{2,3}")
+_LER_REPORT = re.compile(
+    r"(?:submittal of )?(?:ler|licensee event report(?: \(ler\))?) "
+    r"(?P<report>\d{4}-\d{3}-\d{2} for [a-z0-9][^,]*?\b(?:plant|station),? "
+    r"units? (?:no\.? )?\d+\b.*)"
+)
+
+
+class _LerKey(NamedTuple):
+    report: str
+    dockets: tuple[str, ...]
+    unscoped_accession: str = ""
+
+
+def _with_ler_keys(
+    docs: List[Dict[str, Any]],
+) -> Iterator[tuple[Dict[str, Any], _LerKey | None]]:
+    """Resolve docket gaps only after seeing all competing scopes for the day."""
+    known: dict[str, set[tuple[str, ...]]] = {}
+    rows: list[tuple[Dict[str, Any], _LerKey | None]] = []
+    for doc in docs:
+        title = " ".join(_doc_title(doc).casefold().split())
+        match = _LER_REPORT.fullmatch(title)
+        if not match and not _LER_REFERENCE.search(title):
+            rows.append((doc, None))
+            continue
+        # Other numbered references keep their literal title. Do not pass
+        # corrections or supplements through the generic revision stripper.
+        report = match["report"] if match else "reference:" + title
+        dockets = tuple(sorted(set(_doc_docket(doc))))
+        if match and dockets:
+            known.setdefault(report, set()).add(dockets)
+        rows.append((doc, _LerKey(report, dockets)))
+
+    for doc, key in rows:
+        if key is not None and not key.dockets:
+            scopes = known.get(key.report, set())
+            scope = next(iter(scopes)) if len(scopes) == 1 else ()
+            if len(scope) == 1:
+                key = _LerKey(key.report, scope)
+            else:
+                # Never use an unsourced docket to connect conflicting sets.
+                key = _LerKey(key.report, (), _doc_accession(doc))
+        yield doc, key
+
+
 def _topic_fingerprint(best_doc: Dict[str, Any]) -> str:
     title = _doc_title(best_doc)
     epid = _extract_epid(title)
@@ -148,10 +197,23 @@ def _fetch_with_fallback(client: APSClient, day: dt.date, args) -> Tuple[dt.date
         cur = prev
         attempt += 1
 
-def _cluster_entries(docs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    clusters: Dict[Tuple[str, str], Dict[str, Any]] = {}
+def _source_order(doc: Dict[str, Any], key: _LerKey | None) -> tuple:
+    # Break ties only after review rank and title. Cross-Talk captures one
+    # accession, so prefer a docketed original PDF over an HTML package.
+    acc = _doc_accession(doc)
+    url = _doc_url(doc)
+    report_pdf = (
+        key is not None and not key.report.startswith("reference:")
+        and bool(_doc_docket(doc)) and re.fullmatch(r"ML(?:\d{9}|\d{5}[A-Z]\d{3})", acc)
+        and url == f"https://www.nrc.gov/docs/{acc[:6]}/{acc}.pdf"
+    )
+    return (not report_pdf, acc, not url, url)
 
-    for d in docs:
+
+def _cluster_entries(docs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    clusters: Dict[_LerKey | tuple[str, str], Dict[str, Any]] = {}
+
+    for d, ler_key in _with_ler_keys(docs):
         title = _doc_title(d)
         if not title:
             continue
@@ -160,10 +222,10 @@ def _cluster_entries(docs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         score, hits = score_title(title)
         score += doc_bonus(title)
 
-        docket_key = ",".join(_doc_docket(d))
-        key = (_normalize_title_for_cluster(title), docket_key)
+        key = ler_key or (_normalize_title_for_cluster(title), ",".join(_doc_docket(d)))
 
         acc = _doc_accession(d) or "UNKNOWN"
+        url = _doc_url(d)
         entry = clusters.get(key)
         if entry is None:
             clusters[key] = {
@@ -171,11 +233,17 @@ def _cluster_entries(docs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
                 "best_score": score,
                 "best_hits": hits,
                 "best_doc": d,
+                "ler_key": ler_key,
                 "accessions": [acc],
+                "urls": {url} if url else set(),
             }
         else:
             entry["accessions"].append(acc)
-            if (-review["rank_score"], title.casefold(), acc) < _entry_sort_key(entry):
+            if url:
+                entry["urls"].add(url)
+            if (-review["rank_score"], title.casefold(), _source_order(d, ler_key)) < (
+                *_entry_sort_key(entry)[:2], _source_order(entry["best_doc"], ler_key)
+            ):
                 entry["review"] = review
                 entry["best_score"] = score
                 entry["best_hits"] = hits
@@ -194,15 +262,23 @@ def _entry_sort_key(entry: Dict[str, Any]) -> Tuple[int, str, str]:
 def _top_topics_no_repeats(docs: List[Dict[str, Any]], top_n: int) -> List[Dict[str, Any]]:
     # Finish grouping before truncating so later members of selected topics are
     # retained. The highest-priority representative wins; legacy scores do not.
-    by_fingerprint: Dict[str, Dict[str, Any]] = {}
+    by_fingerprint: Dict[str | _LerKey, Dict[str, Any]] = {}
     for candidate in _cluster_entries(docs):
-        fp = _topic_fingerprint(candidate["best_doc"])
+        # Never re-merge separate reports via a shared project, EPID or NEI ID.
+        ler_key = candidate.pop("ler_key")
+        fp = ler_key or _topic_fingerprint(candidate["best_doc"])
+        candidate["dockets"] = list(ler_key.dockets) if ler_key else _doc_docket(candidate["best_doc"])
         existing = by_fingerprint.get(fp)
         if existing is None:
             by_fingerprint[fp] = candidate
         else:
             existing["accessions"] = sorted(set(existing["accessions"] + candidate["accessions"]))
-    return sorted(by_fingerprint.values(), key=_entry_sort_key)[:max(0, top_n)]
+            existing["urls"].update(candidate["urls"])
+    selected = sorted(by_fingerprint.values(), key=_entry_sort_key)[:max(0, top_n)]
+    for entry in selected:
+        primary = _doc_url(entry["best_doc"])
+        entry["urls"] = sorted(entry["urls"], key=lambda u: (u != primary, u))
+    return selected
 
 def cmd_run(args) -> int:
     requested_day = _parse_requested_date(args)
@@ -231,11 +307,10 @@ def cmd_run(args) -> int:
         best = t["best_doc"]
         title = _doc_title(best)
         acc = _doc_accession(best)
-        dockets = _doc_docket(best)
+        dockets = t["dockets"]
         score = t["best_score"]
         hits = t["best_hits"]
         files = t["accessions"]
-        url = _doc_url(best)
 
         sev_label, sev_color = _sev_for_score(score)
         review = t["review"]
@@ -251,7 +326,7 @@ def cmd_run(args) -> int:
         if len(files) > 6:
             show += f", … (+{len(files)-6} more)"
         print(f"     files: {show}")
-        if url:
+        for url in t["urls"]:
             print(f"     url: {url}")
 
         # Agent-friendly topic entry
@@ -267,7 +342,7 @@ def cmd_run(args) -> int:
             "dockets": dockets,
             "accessions": files,
             "best_accession": acc,
-            "urls": [u for u in [url] if u],
+            "urls": t["urls"],
         })
 
     # Export run artifact JSON
